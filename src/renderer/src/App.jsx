@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useMemo } from 'react'
 import logoSimbolo from './assets/logo-simbolo.svg'
+import cabecalhoImg from './assets/cabecalho.png'
 
 const MESES = [
   'Janeiro',
@@ -457,6 +458,22 @@ function RodapeFolha() {
   )
 }
 
+/* Cabeçalho da folha, como no papel da Agrafametal: os dois logótipos lado a lado,
+   uma linha e o nome da empresa por baixo */
+function CabecalhoEmpresa() {
+  return (
+    <div className="mb-1">
+      <img
+        src={cabecalhoImg}
+        alt="Agrafametal"
+        className="h-[28mm] w-auto mx-auto object-contain"
+      />
+      <div className="border-t border-gray-400 mt-1 mb-2"></div>
+      <h1 className="text-3xl font-extrabold text-gray-900">Agrafametal, Lda.</h1>
+    </div>
+  )
+}
+
 /* Folha só para impressão (usada pelo ícone "Imprimir" da lista de registos).
    Invisível no ecrã; na impressão sai exatamente igual à folha aberta. */
 function FolhaImpressao({ rel, subtitulo }) {
@@ -468,7 +485,7 @@ function FolhaImpressao({ rel, subtitulo }) {
             <tr className="block">
               <td className="block p-0">
                 <div className="text-center mb-6">
-                  <h1 className="text-3xl font-extrabold text-gray-900 mb-1">Agrafametal, Lda.</h1>
+                  <CabecalhoEmpresa />
                   <div className="bg-blue-50 border-t border-b border-blue-200 py-1 mb-6">
                     <p className="text-[11px] font-semibold text-gray-600 tracking-wide">
                       <span>NIF 514 304 197 — </span>
@@ -1212,6 +1229,19 @@ export default function App() {
     clearTimeout(toastTimerRef.current)
     toastTimerRef.current = setTimeout(() => setToast(null), tipo === 'sucesso' ? 3500 : 7000)
   }
+
+  // Disco externo: faixa vermelha enquanto o disco não responde
+  const [discoOk, setDiscoOk] = useState(true)
+  useEffect(() => {
+    window.api
+      .getEstadoDisco?.()
+      .then((e) => setDiscoOk(e.ok))
+      .catch(() => {})
+    return window.api.onEstadoDisco?.((e) => {
+      setDiscoOk(e.ok)
+      if (e.ok) mostrarToast('O disco voltou a responder. Já pode guardar normalmente.', 'sucesso')
+    })
+  }, [])
 
   // Confirmações (substituem o window.confirm)
   const [pedidoConfirmacao, setPedidoConfirmacao] = useState(null)
@@ -2308,6 +2338,17 @@ export default function App() {
           </div>
         )}
 
+        {!discoOk && (
+          <div
+            role="alert"
+            className="bg-danger-600 text-white text-sm font-semibold px-5 py-2 flex items-center gap-2 shrink-0"
+          >
+            <i className="fa-solid fa-hard-drive"></i>O disco não está a responder: verifique se o
+            disco externo está bem ligado. O programa volta a ligar-se sozinho e esta mensagem
+            desaparece. Até lá, nada é gravado.
+          </div>
+        )}
+
         {/* Área de Conteúdo */}
         <div className="flex-1 overflow-y-auto p-5 lg:p-8 print:hidden">
           {!activeMachine && activeCompany ? (
@@ -2873,9 +2914,7 @@ export default function App() {
                 <tr className="block">
                   <td className="block p-0">
                     <div className="text-center mb-6">
-                      <h1 className="text-3xl font-extrabold text-gray-900 mb-1">
-                        Agrafametal, Lda.
-                      </h1>
+                      <CabecalhoEmpresa />
                       <div className="bg-blue-50 border-t border-b border-blue-200 py-1 mb-6 group cursor-text">
                         <p className="text-[11px] font-semibold text-gray-600 tracking-wide">
                           <span>NIF 514 304 197 — </span>

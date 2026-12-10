@@ -1,3 +1,27 @@
+# Agrafametal: alterações da versão 1.3.0
+
+### 1. Disco externo: falhas tratadas sem erros técnicos
+- Se o disco deixar de responder ao guardar, aparece uma mensagem clara. A informação não é guardada a meio e o texto continua no ecrã.
+- Enquanto o disco não responde, há uma faixa vermelha no topo. O programa vigia o disco de 3 em 3 s e volta a ligar-se sozinho à base de dados. Depois aparece o aviso verde «O disco voltou a responder».
+- Erro ao abrir o programa (por exemplo, falta do ficheiro `win32-x64.node` na versão portátil): mostra uma explicação simples e o botão «Tentar novamente».
+- A base de dados grava com `synchronous = FULL`: cada gravação só termina quando está escrita no disco.
+- No arranque é feita uma verificação rápida da base de dados. Se estiver danificada, aparece um aviso a indicar onde estão as cópias.
+- De 15 em 15 s o programa confirma também que o disco grava. Assim deteta um disco que continua a aparecer mas deixou de responder, por exemplo por mau contacto do cabo.
+- Se o disco devolver dados errados no momento em que é desligado, o programa mostra a mesma mensagem clara, e não um erro técnico.
+
+### 2. Cópias automáticas
+- É feita uma cópia por dia da base de dados em dois sítios: no disco (`dados/backups/automaticas`) e neste computador (`%APPDATA%/agrafametal-app/copias_automaticas`). Ficam as últimas 15.
+- Restaura-se pelo menu «Restaurar cópia de segurança» (ficheiro `.db`).
+
+### 3. Folha de custos
+- Tem agora dois separadores: «Preencher» (onde se escreve) e «Folha final» (o que se imprime), no formato da folha em papel: Quant. | Designação | Unid. | Total | Horas.
+- A «Folha final» só mostra as linhas preenchidas.
+- Por trás da tabela da «Folha final» há uma costura grande e muito clara, como marca de água. Sai na impressão e não tapa o texto.
+
+### 4. Logótipos nos documentos impressos
+- Cabeçalho escolhido pelo cliente: a lata ao centro, com as costuras em pé dos dois lados, encostadas à lata.
+- Aparece na folha de registo (ícone «Imprimir») e na folha de custos (Excel).
+
 # Agrafametal: alterações da versão 1.2.0
 
 ## O que mudou

@@ -54,6 +54,13 @@ const api = {
 
   // Sistema
   getAppInfo: () => ipcRenderer.invoke('app:info'),
+  // Disco externo: estado atual e aviso quando desliga / volta a ligar
+  getEstadoDisco: () => ipcRenderer.invoke('app:estadoDisco'),
+  onEstadoDisco: (callback) => {
+    const ouvinte = (_event, estado) => callback(estado)
+    ipcRenderer.on('disco:estado', ouvinte)
+    return () => ipcRenderer.removeListener('disco:estado', ouvinte)
+  },
   abrirPastaDados: () => ipcRenderer.invoke('app:abrirPastaDados'),
   imprimir: () => ipcRenderer.invoke('app:imprimir'),
   exportarPDF: (tituloSugerido) => ipcRenderer.invoke('app:exportarPDF', tituloSugerido)

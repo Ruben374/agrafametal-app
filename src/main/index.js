@@ -9,11 +9,17 @@ import {
   renameSync,
   readdirSync,
   statSync,
-  rmSync
+  rmSync,
+  openSync,
+  writeSync,
+  fsyncSync,
+  closeSync
 } from 'fs'
 import { scryptSync, randomBytes, timingSafeEqual } from 'crypto'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import icon from '../../resources/icon.png?asset'
+import logotipo from '../../resources/cabecalho.png?asset'
+import marcaAgua from '../../resources/marca_agua.png?asset'
 import Database from 'better-sqlite3'
 import { criarFolhaCustos, lerValoresCustos, CUSTOS_PADRAO } from './custos'
 import { criarZip, inspecionarZip, extrairZip, extrairSoBD } from './zip'
@@ -280,6 +286,9 @@ function abrirBD(caminho) {
   } catch (err) {
     console.warn('Não foi possível mudar o journal_mode para DELETE:', err.message)
   }
+  // FULL: cada gravação só termina quando está mesmo escrita no disco
+  // (se o disco for desligado a meio, a gravação é anulada por inteiro na abertura seguinte)
+  nova.pragma('synchronous = FULL')
   nova.pragma('foreign_keys = ON')
 
   nova.exec(`
@@ -365,14 +374,244 @@ function initDB() {
       prepararSenha()
       prepararPastasRegistos()
     }
+    verificarIntegridade()
     return true
   } catch (err) {
-    dialog.showErrorBox(
-      'Erro Crítico na Base de Dados',
-      'Não foi possível aceder ao ficheiro de base de dados.\n\n' +
-        `Pasta: ${dadosDir}\nDetalhe: ${err.message}`
-    )
+    erroNoArranque(err)
     return false
+  }
+}
+
+/* ================= DISCO EXTERNO E SEGURANÇA DOS DADOS =================
+   - Se o disco deixar de responder (cabo, porta USB, poupança de energia), a gravação
+     falha sem estragar nada: o SQLite anula a gravação incompleta.
+   - A app avisa com uma mensagem clara, vigia o disco de 3 em 3 s e volta a ligar-se
+     sozinha à base de dados quando o disco responde outra vez.
+   - Cópias automáticas diárias da base de dados: no disco (dados/backups/automaticas)
+     e também neste computador (pasta da app no AppData), caso o disco se avarie. */
+
+let discoOk = true
+let restauroEmCurso = false
+const COPIAS_A_GUARDAR = 15
+
+const MSG_DISCO_RELIGADO =
+  'Houve uma falha momentânea no acesso ao disco e a informação NÃO foi guardada. ' +
+  'A ligação já foi reposta: carregue outra vez no botão para guardar.'
+const MSG_DISCO_DESLIGADO =
+  'O disco deixou de responder e a informação NÃO foi guardada. ' +
+  'Verifique se o disco externo está bem ligado (de preferência diretamente ao computador). ' +
+  'O programa volta a ligar-se sozinho; depois carregue outra vez no botão para guardar. ' +
+  'O que escreveu continua no ecrã.'
+
+function ehErroDisco(err) {
+  const codigo = String(err?.code || '')
+  const msg = String(err?.message || '')
+  if (/^SQLITE_(IOERR|CANTOPEN|READONLY_DBMOVED)/.test(codigo)) return true
+  if (/disk I\/O error|unable to open database file|database connection is not open/i.test(msg))
+    return true
+  if (['EIO', 'ENODEV', 'ENXIO'].includes(codigo)) return true
+  // ficheiro/pasta «desaparecido», ou a BD «estragada» porque o disco devolveu lixo ao ser desligado:
+  // só conta como falha do disco se o disco não responder (assim um erro verdadeiro não fica escondido)
+  if (['ENOENT', 'EBUSY', 'EPERM', 'EACCES', 'UNKNOWN'].includes(codigo)) return !discoResponde()
+  if (
+    /^SQLITE_(CORRUPT|NOTADB|FULL|PROTOCOL)/.test(codigo) ||
+    /malformed|not a database/i.test(msg)
+  )
+    return !discoResponde()
+  return false
+}
+
+// O disco está mesmo a responder? (o ficheiro existe e é possível gravar e forçar a escrita física)
+function discoResponde() {
+  return bdAcessivel() && discoGrava()
+}
+
+function bdAcessivel() {
+  try {
+    statSync(dbPath)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function avisarJanelas(canal, dados) {
+  BrowserWindow.getAllWindows().forEach((w) => {
+    if (!w.isDestroyed()) w.webContents.send(canal, dados)
+  })
+}
+
+function marcarDisco(ok) {
+  if (discoOk === ok) return
+  discoOk = ok
+  avisarJanelas('disco:estado', { ok })
+}
+
+// Confirma que o disco grava mesmo (escreve, força a escrita física e apaga um ficheiro de teste)
+function discoGrava() {
+  if (somenteLeitura) return true
+  const teste = join(dadosDir, `.teste-disco-${process.pid}`)
+  let fd = null
+  try {
+    fd = openSync(teste, 'w')
+    writeSync(fd, 'ok')
+    fsyncSync(fd)
+    closeSync(fd)
+    fd = null
+    unlinkSync(teste)
+    return true
+  } catch {
+    try {
+      if (fd !== null) closeSync(fd)
+    } catch {
+      // ignora
+    }
+    return false
+  }
+}
+
+// Fecha a ligação antiga (que fica inválida quando o disco é desligado) e abre outra
+function tentarReligar() {
+  if (restauroEmCurso || !bdAcessivel() || !discoGrava()) return false
+  try {
+    try {
+      if (db && db.open) db.close()
+    } catch {
+      // a ligação antiga já não serve: ignora
+    }
+    db = abrirBD(dbPath)
+    db.prepare('SELECT COUNT(*) AS n FROM config').get()
+    marcarDisco(true)
+    setTimeout(() => copiaAutomatica(), 2000) // se a cópia do dia falhou, tenta outra vez
+    return true
+  } catch (err) {
+    console.warn('Ainda não foi possível voltar a abrir a base de dados:', err.message)
+    marcarDisco(false)
+    return false
+  }
+}
+
+// Usado por todos os pedidos da interface: troca o erro técnico por uma mensagem clara
+function tratarErro(err) {
+  if (!ehErroDisco(err)) throw err
+  console.warn('Falha de acesso ao disco:', err.message)
+  marcarDisco(false)
+  throw new Error(tentarReligar() ? MSG_DISCO_RELIGADO : MSG_DISCO_DESLIGADO)
+}
+
+function vigiarDisco() {
+  let voltas = 0
+  setInterval(() => {
+    if (restauroEmCurso) return
+    voltas++
+    if (!bdAcessivel()) marcarDisco(false)
+    else if (!discoOk) tentarReligar()
+    // de 15 em 15 s confirma também que o disco grava (apanha um disco que «está lá» mas não responde)
+    else if (voltas % 5 === 0 && !discoGrava()) marcarDisco(false)
+  }, 3000)
+}
+
+// Erro ao abrir o programa: mensagem clara + «Tentar novamente»
+function erroNoArranque(err) {
+  const msg = String(err?.message || err)
+  const moduloEmFalta =
+    /\.node\b|localizar o m.dulo|specified module could not be found|NODE_MODULE_VERSION|ERR_DLOPEN_FAILED/i.test(
+      msg
+    )
+  const detalheDisco = ehErroDisco(err) || !existsSync(dadosDir)
+  let mensagem = 'Não foi possível abrir a base de dados.'
+  let explicacao =
+    'Feche todas as janelas do programa e volte a abrir. Se o problema continuar, contacte o suporte.'
+  if (moduloEmFalta) {
+    mensagem = 'O programa não arrancou corretamente.'
+    explicacao =
+      'Faltou um ficheiro temporário do programa (normalmente porque o disco externo falhou ' +
+      'durante a abertura, ou porque o antivírus o bloqueou).\n\n' +
+      '• Confirme que o disco externo está bem ligado (de preferência diretamente ao computador).\n' +
+      '• Carregue em «Tentar novamente».\n\nOs seus dados não foram afetados.'
+  } else if (detalheDisco) {
+    mensagem = 'Não foi possível aceder aos dados no disco.'
+    explicacao =
+      'Confirme que o disco externo está bem ligado e carregue em «Tentar novamente».\n\n' +
+      'Os seus dados não foram afetados.'
+  }
+  const r = dialog.showMessageBoxSync({
+    type: 'error',
+    title: 'Agrafametal',
+    noLink: true,
+    message: mensagem,
+    detail: `${explicacao}\n\nPasta dos dados: ${dadosDir}\nDetalhe técnico: ${msg}`,
+    buttons: ['Tentar novamente', 'Sair'],
+    defaultId: 0,
+    cancelId: 1
+  })
+  if (r === 0) {
+    // na versão portátil volta a abrir o .exe original (não a cópia temporária)
+    app.relaunch({ execPath: process.env.PORTABLE_EXECUTABLE_FILE || process.execPath })
+  }
+}
+
+// Verificação rápida no arranque: avisa se a base de dados estiver danificada
+let bdDanificada = false
+function verificarIntegridade() {
+  try {
+    const r = db.pragma('quick_check', { simple: true })
+    bdDanificada = r !== 'ok'
+  } catch (err) {
+    bdDanificada = true
+    console.warn('quick_check falhou:', err.message)
+  }
+  if (bdDanificada) {
+    dialog.showMessageBoxSync({
+      type: 'warning',
+      title: 'Agrafametal',
+      noLink: true,
+      message: 'A base de dados pode estar danificada.',
+      detail:
+        'Recomenda-se restaurar a cópia automática mais recente: Menu › Restaurar cópia de segurança.\n\n' +
+        `Cópias no disco: ${join(dadosDir, 'backups', 'automaticas')}\n` +
+        `Cópias neste computador: ${pastaCopiasPC()}\n\n` +
+        'Se tiver dúvidas, contacte o suporte antes de continuar a trabalhar.',
+      buttons: ['OK']
+    })
+  }
+}
+
+const pastaCopiasPC = () => join(app.getPath('userData'), 'copias_automaticas')
+
+const hojeCarimbo = () => hojeLocal()
+
+// Guarda no máximo COPIAS_A_GUARDAR cópias (apaga as mais antigas)
+function limparCopiasAntigas(pasta) {
+  try {
+    const ficheiros = readdirSync(pasta)
+      .filter((f) => /^agrafametal_\d{4}-\d{2}-\d{2}\.db$/.test(f))
+      .sort()
+    for (const f of ficheiros.slice(0, Math.max(0, ficheiros.length - COPIAS_A_GUARDAR))) {
+      unlinkSync(join(pasta, f))
+    }
+  } catch (err) {
+    console.warn('Limpeza das cópias automáticas:', err.message)
+  }
+}
+
+// Uma cópia por dia (não substitui a do dia, nem copia uma base de dados danificada)
+async function copiaAutomatica() {
+  if (somenteLeitura || bdDanificada || !db?.open) return
+  const nome = `agrafametal_${hojeCarimbo()}.db`
+  const destinos = [join(dadosDir, 'backups', 'automaticas'), pastaCopiasPC()]
+  for (const pasta of destinos) {
+    try {
+      mkdirSync(pasta, { recursive: true })
+      const destino = join(pasta, nome)
+      if (existsSync(destino)) continue
+      const tmp = destino + '.parcial'
+      await db.backup(tmp) // cópia consistente, mesmo com a BD aberta
+      renameSync(tmp, destino)
+      limparCopiasAntigas(pasta)
+    } catch (err) {
+      console.warn(`Cópia automática em ${pasta} falhou:`, err.message)
+    }
   }
 }
 
@@ -671,8 +910,18 @@ function posicaoVisivel(b) {
 /* ================= API (IPC) ================= */
 
 function registarAPI() {
+  // Todos os pedidos passam por aqui: erros de disco viram mensagens claras
+  const handle = (canal, fn) =>
+    ipcMain.handle(canal, async (...args) => {
+      try {
+        return await fn(...args)
+      } catch (err) {
+        return tratarErro(err)
+      }
+    })
+
   // --- CONFIGURAÇÕES ---
-  ipcMain.handle('db:getConfig', () => {
+  handle('db:getConfig', () => {
     const rows = db.prepare('SELECT * FROM config').all()
     const configObj = {}
     rows.forEach((r) => {
@@ -684,7 +933,7 @@ function registarAPI() {
   // Chaves de estado (última máquina, pastas abertas...) são livres; o cabeçalho
   // da folha precisa de senha; a senha só se muda por app:alterarSenha.
   const CONFIG_PROTEGIDA = ['cabecalho_subtitulo']
-  ipcMain.handle('db:setConfig', (event, chave, valor, senha) => {
+  handle('db:setConfig', (event, chave, valor, senha) => {
     exigirEscrita()
     if (String(chave).startsWith('senha') || String(chave).startsWith('custo_')) {
       throw new Error('Chave reservada.')
@@ -697,7 +946,7 @@ function registarAPI() {
   })
 
   // --- EMPRESAS ---
-  ipcMain.handle('db:getEmpresas', () => {
+  handle('db:getEmpresas', () => {
     const empresas = db.prepare('SELECT * FROM empresas ORDER BY nome ASC').all()
     const stmt = db.prepare('SELECT * FROM maquinas WHERE empresa_id = ? ORDER BY nome ASC')
     for (let empresa of empresas) {
@@ -706,7 +955,7 @@ function registarAPI() {
     return empresas
   })
 
-  ipcMain.handle('db:addEmpresa', (event, nome) => {
+  handle('db:addEmpresa', (event, nome) => {
     exigirEscrita()
     const nomeLimpo = String(nome ?? '').trim()
     if (!nomeLimpo) throw new Error('Nome da empresa não pode estar vazio')
@@ -719,7 +968,7 @@ function registarAPI() {
     return { id, nome: nomeLimpo, maquinas: [], aviso }
   })
 
-  ipcMain.handle('db:updateEmpresa', (event, id, nome, senha) => {
+  handle('db:updateEmpresa', (event, id, nome, senha) => {
     exigirEscrita()
     exigirSenha(senha)
     const nomeLimpo = String(nome ?? '').trim()
@@ -731,7 +980,7 @@ function registarAPI() {
 
   // Remove a empresa; as máquinas e os registos saem em cascata (ON DELETE CASCADE)
   // A pasta da empresa vai primeiro para _eliminados: se houver ficheiros abertos, nada é apagado
-  ipcMain.handle('db:deleteEmpresa', (event, id, senha) => {
+  handle('db:deleteEmpresa', (event, id, senha) => {
     exigirEscrita()
     exigirSenha(senha)
     const pasta = encontrarPastaEmpresa(id)
@@ -741,7 +990,7 @@ function registarAPI() {
   })
 
   // --- MÁQUINAS ---
-  ipcMain.handle('db:addMaquina', (event, empresaId, nome) => {
+  handle('db:addMaquina', (event, empresaId, nome) => {
     exigirEscrita()
     const nomeLimpo = String(nome ?? '').trim()
     if (!nomeLimpo) throw new Error('Nome da máquina não pode estar vazio')
@@ -759,7 +1008,7 @@ function registarAPI() {
         .forEach((r) => sincronizarPastaRegisto(r.id))
     })
 
-  ipcMain.handle('db:updateMaquina', (event, id, d) => {
+  handle('db:updateMaquina', (event, id, d) => {
     exigirEscrita()
     exigirDesbloqueio('maquina', id)
     const stmt = db.prepare(`
@@ -807,7 +1056,7 @@ function registarAPI() {
     'cidade',
     'pais'
   ]
-  ipcMain.handle('db:updateCampoMaquina', (event, id, campo, valor) => {
+  handle('db:updateCampoMaquina', (event, id, campo, valor) => {
     exigirEscrita()
     exigirDesbloqueio('maquina', id)
     if (!CAMPOS_MAQUINA.includes(campo)) throw new Error('Campo inválido: ' + campo)
@@ -818,7 +1067,7 @@ function registarAPI() {
     return { aviso: campo === 'nome' ? sincronizarPastasMaquina(id) : null }
   })
 
-  ipcMain.handle('db:deleteMaquina', (event, id, senha) => {
+  handle('db:deleteMaquina', (event, id, senha) => {
     exigirEscrita()
     exigirSenha(senha)
     db.prepare('SELECT pasta FROM relatorios WHERE maquina_id = ? AND pasta IS NOT NULL')
@@ -829,20 +1078,20 @@ function registarAPI() {
   })
 
   // --- RELATÓRIOS ---
-  ipcMain.handle('db:getRelatorios', (event, maquinaId) => {
+  handle('db:getRelatorios', (event, maquinaId) => {
     return db
       .prepare('SELECT * FROM relatorios WHERE maquina_id = ? ORDER BY data DESC, id DESC')
       .all(maquinaId)
   })
 
   // Registo completo (abrir a partir da vista da empresa)
-  ipcMain.handle('db:getRelatorio', (event, id) =>
+  handle('db:getRelatorio', (event, id) =>
     db.prepare('SELECT * FROM relatorios WHERE id = ?').get(id)
   )
 
   // Registo novo: livre (só exige a data). Registo existente: só com desbloqueio.
   // manterAberto (botão «Aplicar»): grava e continua em edição.
-  ipcMain.handle('db:saveRelatorio', (event, maquinaId, d) => {
+  handle('db:saveRelatorio', (event, maquinaId, d) => {
     exigirEscrita()
     validarDataRegisto(d.data)
     const posGravar = (id) => {
@@ -889,7 +1138,7 @@ function registarAPI() {
   })
 
   // A pasta do registo (documentos, folha de custos) vai para registos/_eliminados
-  ipcMain.handle('db:deleteRelatorio', (event, id, senha) => {
+  handle('db:deleteRelatorio', (event, id, senha) => {
     exigirEscrita()
     exigirSenha(senha)
     const r = db.prepare('SELECT pasta FROM relatorios WHERE id = ?').get(id)
@@ -900,7 +1149,7 @@ function registarAPI() {
 
   // --- VISTA DA EMPRESA: MESES ---
   // Número de registos por mês (todas as máquinas da empresa) num ano
-  ipcMain.handle('db:getResumoMensal', (event, empresaId, ano) => {
+  handle('db:getResumoMensal', (event, empresaId, ano) => {
     const emp = db.prepare('SELECT id, created_at FROM empresas WHERE id = ?').get(empresaId)
     if (!emp) throw new Error('A empresa já não existe.')
     const meses = Array(12).fill(0)
@@ -926,7 +1175,7 @@ function registarAPI() {
     return { meses, criadaEm, anoMin }
   })
 
-  ipcMain.handle('db:getRegistosMes', (event, empresaId, ano, mes) =>
+  handle('db:getRegistosMes', (event, empresaId, ano, mes) =>
     db
       .prepare(
         `SELECT r.id, r.data, r.titulo, r.tecnico, r.tipo_manutencao, r.maquina_id,
@@ -959,7 +1208,7 @@ function registarAPI() {
     return a === b || a.startsWith(b + sep)
   }
 
-  ipcMain.handle('app:backup', async (event) => {
+  handle('app:backup', async (event) => {
     const { canceled, filePath } = await dialog.showSaveDialog(
       BrowserWindow.fromWebContents(event.sender),
       {
@@ -981,7 +1230,7 @@ function registarAPI() {
 
   // Passo 1 do restauro: escolher e validar o ficheiro (ainda não altera nada)
   // Aceita o zip (v1.2) e o .db das versões anteriores
-  ipcMain.handle('app:escolherRestauro', async (event) => {
+  handle('app:escolherRestauro', async (event) => {
     const { canceled, filePaths } = await dialog.showOpenDialog(
       BrowserWindow.fromWebContents(event.sender),
       {
@@ -1017,9 +1266,18 @@ function registarAPI() {
   })
 
   // Passo 2 do restauro (depois de o utilizador confirmar)
-  ipcMain.handle('app:restaurar', async (event, caminho, senha) => {
+  handle('app:restaurar', async (event, caminho, senha) => {
     exigirEscrita()
     exigirSenha(senha)
+    restauroEmCurso = true
+    try {
+      return await restaurar(caminho)
+    } finally {
+      restauroEmCurso = false
+    }
+  })
+
+  async function restaurar(caminho) {
     const eZip = extname(caminho).toLowerCase() === '.zip'
     // a senha atual mantém-se (a da cópia antiga nunca volta a valer)
     const hashAtual = lerConfig('senha_hash')
@@ -1103,10 +1361,10 @@ function registarAPI() {
     rmSync(pastaTmp, { recursive: true, force: true })
     prepararPastasRegistos()
     return { sucesso: true, copiaAnterior }
-  })
+  }
 
   // --- DOCUMENTOS DE CADA REGISTO ---
-  ipcMain.handle('docs:listar', (event, id) => {
+  handle('docs:listar', (event, id) => {
     const r = dadosRegisto(id)
     if (!r) throw new Error('O registo já não existe.')
     const pasta = r.pasta && existsSync(absoluto(r.pasta)) ? absoluto(r.pasta) : null
@@ -1132,7 +1390,7 @@ function registarAPI() {
     }
   })
 
-  ipcMain.handle('docs:adicionar', async (event, id) => {
+  handle('docs:adicionar', async (event, id) => {
     exigirEscrita()
     const { canceled, filePaths } = await dialog.showOpenDialog(
       BrowserWindow.fromWebContents(event.sender),
@@ -1145,13 +1403,13 @@ function registarAPI() {
     return { adicionados: filePaths.length }
   })
 
-  ipcMain.handle('docs:abrir', async (event, id, nome) => {
+  handle('docs:abrir', async (event, id, nome) => {
     const erro = await shell.openPath(ficheiroDoRegisto(id, nome))
     if (erro) throw new Error(`Não foi possível abrir «${nome}»: ${erro}`)
     return true
   })
 
-  ipcMain.handle('docs:abrirPasta', async (event, id) => {
+  handle('docs:abrirPasta', async (event, id) => {
     const r = dadosRegisto(id)
     const pasta =
       r?.pasta && existsSync(absoluto(r.pasta)) ? absoluto(r.pasta) : garantirPastaRegisto(id)
@@ -1161,7 +1419,7 @@ function registarAPI() {
   })
 
   // Remover um documento pede a senha; o ficheiro vai para registos/_eliminados
-  ipcMain.handle('docs:remover', (event, id, nome, senha) => {
+  handle('docs:remover', (event, id, nome, senha) => {
     exigirEscrita()
     exigirSenha(senha)
     moverParaEliminados(ficheiroDoRegisto(id, nome))
@@ -1169,7 +1427,7 @@ function registarAPI() {
   })
 
   // Cria a folha de custos (se ainda não existir) e abre-a no Excel
-  ipcMain.handle('docs:folhaCustos', async (event, id) => {
+  handle('docs:folhaCustos', async (event, id) => {
     const r = dadosRegisto(id)
     if (!r) throw new Error('O registo já não existe.')
     const existente = r.pasta && join(absoluto(r.pasta), nomeFolhaCustos(id))
@@ -1182,6 +1440,8 @@ function registarAPI() {
       const res = await criarFolhaCustos({
         destino: caminho,
         modelo: join(dadosDir, 'modelo_custos.xlsx'),
+        logo: logotipo,
+        marca: marcaAgua,
         info: {
           id,
           empresa: r.empresa_nome,
@@ -1208,12 +1468,12 @@ function registarAPI() {
   })
 
   // --- CONFIGURAÇÃO DE CUSTOS (valores por defeito das folhas novas) ---
-  ipcMain.handle('custos:get', () => ({
+  handle('custos:get', () => ({
     ...lerValoresCustos(lerConfig),
     temModelo: existsSync(join(dadosDir, 'modelo_custos.xlsx'))
   }))
 
-  ipcMain.handle('custos:set', (event, valores, senha) => {
+  handle('custos:set', (event, valores, senha) => {
     exigirEscrita()
     exigirSenha(senha)
     const gravar = db.prepare(
@@ -1237,7 +1497,7 @@ function registarAPI() {
 
   // --- SENHA ---
   // Desbloqueia a edição de uma máquina (chapa) ou de um registo existente
-  ipcMain.handle('auth:desbloquear', (event, tipo, id, senha) => {
+  handle('auth:desbloquear', (event, tipo, id, senha) => {
     exigirEscrita()
     if (!(tipo in desbloqueios)) throw new Error('Tipo inválido.')
     exigirSenha(senha)
@@ -1245,12 +1505,12 @@ function registarAPI() {
     return true
   })
 
-  ipcMain.handle('auth:bloquear', (event, tipo) => {
+  handle('auth:bloquear', (event, tipo) => {
     if (tipo in desbloqueios) desbloqueios[tipo] = null
     return true
   })
 
-  ipcMain.handle('auth:alterarSenha', (event, atual, nova) => {
+  handle('auth:alterarSenha', (event, atual, nova) => {
     exigirEscrita()
     exigirSenha(atual)
     const s = String(nova ?? '')
@@ -1261,7 +1521,7 @@ function registarAPI() {
 
   // --- SISTEMA / IMPRESSÃO / PDF ---
   // Abre a janela de impressão do sistema (escolher impressora, cópias...)
-  ipcMain.handle(
+  handle(
     'app:imprimir',
     (event) =>
       new Promise((resolver) => {
@@ -1272,7 +1532,9 @@ function registarAPI() {
       })
   )
 
-  ipcMain.handle('app:info', () => ({
+  handle('app:estadoDisco', () => ({ ok: discoOk }))
+
+  handle('app:info', () => ({
     versao: app.getVersion(),
     pastaDados: dadosDir,
     ficheiro: dbPath,
@@ -1281,9 +1543,9 @@ function registarAPI() {
     bdNova
   }))
 
-  ipcMain.handle('app:abrirPastaDados', () => shell.openPath(dadosDir))
+  handle('app:abrirPastaDados', () => shell.openPath(dadosDir))
 
-  ipcMain.handle('app:exportarPDF', async (event, tituloSugerido) => {
+  handle('app:exportarPDF', async (event, tituloSugerido) => {
     // Remove caracteres proibidos em nomes de ficheiro no Windows (ex.: "/" num título)
     const nomeFicheiro =
       String(tituloSugerido || 'relatorio')
@@ -1444,6 +1706,10 @@ if (!app.requestSingleInstanceLock()) {
     }
     registarAPI()
     createWindow()
+    vigiarDisco()
+    // cópia automática do dia (alguns segundos depois de abrir, para não atrasar o arranque)
+    setTimeout(() => copiaAutomatica(), 5000)
+    setInterval(() => copiaAutomatica(), 30 * 60 * 1000) // se o programa ficar aberto de um dia para o outro
 
     app.on('activate', function () {
       if (BrowserWindow.getAllWindows().length === 0) createWindow()
