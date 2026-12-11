@@ -20,7 +20,12 @@
 
 ### 4. Logótipos nos documentos impressos
 - Cabeçalho escolhido pelo cliente: a lata ao centro, com as costuras em pé dos dois lados, encostadas à lata.
+- As duas costuras ligam-se por baixo da lata, com a mesma cor, como se fossem uma só peça.
 - Aparece na folha de registo (ícone «Imprimir») e na folha de custos (Excel).
+
+### 5. Marca de água nas folhas de manutenção
+- A folha de registo tem a mesma costura clara da folha de custos, ao centro e por trás do texto.
+- Aparece no ecrã, na impressão e no PDF exportado. Em registos com várias páginas, repete-se em cada página.
 
 # Agrafametal: alterações da versão 1.2.0
 

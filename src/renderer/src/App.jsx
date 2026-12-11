@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useMemo } from 'react'
 import logoSimbolo from './assets/logo-simbolo.svg'
 import cabecalhoImg from './assets/cabecalho.png'
+import marcaAguaImg from './assets/marca_agua.png'
 
 const MESES = [
   'Janeiro',
@@ -474,13 +475,20 @@ function CabecalhoEmpresa() {
   )
 }
 
+/* Marca de água da folha (a mesma costura clara das folhas de custos).
+   No ecrã fica ao centro da folha; na impressão repete-se ao centro de cada página. */
+function MarcaAgua() {
+  return <img src={marcaAguaImg} alt="" aria-hidden="true" className="folha-marca-agua" />
+}
+
 /* Folha só para impressão (usada pelo ícone "Imprimir" da lista de registos).
    Invisível no ecrã; na impressão sai exatamente igual à folha aberta. */
 function FolhaImpressao({ rel, subtitulo }) {
   return (
     <div className="hidden print:block">
       <div className="folha-a4-pagina folha-original w-[210mm] min-h-[297mm] bg-white mx-auto flex flex-col p-[20mm] relative">
-        <table className="folha-a4 flex flex-col flex-grow w-full border-collapse">
+        <MarcaAgua />
+        <table className="folha-a4 relative z-[1] flex flex-col flex-grow w-full border-collapse">
           <thead className="folha-a4-header block">
             <tr className="block">
               <td className="block p-0">
@@ -2880,6 +2888,7 @@ export default function App() {
           </details>
 
           <div className="folha-a4-pagina folha-original w-[210mm] max-w-[calc(100%-1rem)] min-h-[297mm] bg-white shadow-2xl mx-auto flex flex-col p-[12mm] lg:p-[20mm] relative">
+            <MarcaAgua />
             {/* Data da intervenção (obrigatória) — controlo de ecrã, não sai na impressão */}
             {folhaEditavel && (
               <div
@@ -2908,7 +2917,7 @@ export default function App() {
               </div>
             )}
 
-            <table className="folha-a4 flex flex-col flex-grow w-full border-collapse">
+            <table className="folha-a4 relative z-[1] flex flex-col flex-grow w-full border-collapse">
               {/* ===== CABEÇALHO — repete em todas as páginas ===== */}
               <thead className="folha-a4-header block">
                 <tr className="block">

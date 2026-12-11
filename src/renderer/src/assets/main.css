@@ -173,7 +173,25 @@ body {
   -moz-tab-size: 4;
 }
 
+/* Marca de água das folhas de manutenção: por trás do texto, sem apanhar cliques */
+.folha-marca-agua {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  height: 140mm;
+  width: auto;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  user-select: none;
+  z-index: 0;
+}
+
 @media print {
+  /* Na impressão fica fixa: o Chromium repete-a ao centro de cada página */
+  .folha-marca-agua {
+    position: fixed !important;
+  }
+
   html,
   body {
     height: auto !important;
